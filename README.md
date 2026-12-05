@@ -113,6 +113,94 @@ origin. For a custom domain, set `DJANGO_ALLOWED_HOSTS` and
 `CSRF_TRUSTED_ORIGINS` in Render. The free web service plan may spin down when
 idle.
 
+## Scheduling design questions
+
+### 1. How are database relationships and data modelled?
+
+Each `Company` owns its employees, clients, pods, operating rules, and monthly
+rosters. A `Client` belongs to one company and stores its processes, public
+holidays, and staffing requirements as JSON. An `Employee` belongs to one
+company, can belong to a pod, and can have a current client and process.
+`EmployeeHistory` and `ClientHistory` record changes over time. Foreign keys,
+unique constraints, and indexes enforce company-scoped relationships and
+lookups. Roster assignments are stored as JSON keyed by employee ID and day;
+they are not separate assignment rows. The app's database tables use the
+`rosterflow_` prefix.
+
+### 2. How does roster generation work?
+
+The generator considers dates in order, then clients and processes in input
+order. It selects employees from the same company who match the process and
+pass availability, employment-status, operating-calendar, weekly-off, and
+consecutive-day checks. Required staffing uses the highest of the process
+minimum, operating-rule minimum, and one employee. Candidates are ranked by
+their current workload, weekend and holiday workload, assignment continuity,
+consecutive-day run, and employee code for deterministic tie-breaking. A final
+validation pass checks the result, and any unfilled staffing is returned as a
+conflict instead of being hidden. The scheduler is a deterministic greedy
+allocator, not a global optimization solver.
+
+### 3. How do single-brand and multiple-brand companies work?
+
+There is no separate `Brand` model: represent each brand as a `Client`. A
+company with one brand creates one client; a company serving multiple brands
+creates one client per brand, each with its own processes, holidays, and
+staffing requirements. Employees are company-scoped and can be considered for
+different clients when their current process allows it. The generator assigns
+an employee to at most one client/process per day and favors continuity with
+their current client and process.
+
+### 4. How is employee unavailability handled?
+
+Employees with `on_leave`, `resigned`, or `terminated` status are excluded;
+`active` and `probation` employees are schedulable. The generator also checks
+weekly off, shift availability, same-day assignments, and the operating rule's
+maximum consecutive working days. **Current limitation:** there is no leave
+model or leave-management API. The pure scheduling function accepts optional
+date-specific `unavailability` input, but the normal database fetcher does not
+provide it yet. Weekly off is currently treated as mandatory unavailable time
+by the implementation, even though `Rules.md` currently labels it a
+preference.
+
+### 5. How are scheduling conflicts handled?
+
+The generator returns structured conflicts when staffing cannot be filled or
+the schedule input is inconsistent. A conflict includes its type, severity,
+date, required and allocated counts, affected employees, and a suggested
+action. Responses include client-safe descriptions and recipient metadata so
+company and client views can show appropriate details. Managers can review
+conflicts and update their status; a conflict does not silently reduce the
+configured staffing requirement.
+
+### 6. What is automated, and what stays under human control?
+
+Managers trigger roster generation and receive a preview with assignments,
+validation results, and conflicts. They can save a draft and adjust individual
+employee/day assignments. Generation does not automatically publish a roster;
+managers remain responsible for reviewing and approving the schedule.
+
+### 7. How does the project scale?
+
+The data model scopes operational records to a company, with indexes on common
+company, status, and relationship lookups. The scheduling algorithm is pure
+Python and processes dates, clients, processes, and employees in a predictable
+sequence. This is suitable for the current application scale, but performance
+has not been benchmarked for large workforces or many concurrent generation
+requests. Larger deployments should measure query and scheduler costs, then
+consider background jobs, caching, and an optimization solver if needed.
+
+### 8. What could be improved next?
+
+- Add leave requests and date-specific employee unavailability to the data
+  model and scheduling API.
+- Add an explicit skills or process-qualification model instead of relying on
+  an employee's current process.
+- Store contractual monthly hour limits and employee shift preferences.
+- Make workload and weekend fairness weights configurable, and evaluate a
+  constraint solver for larger scheduling problems.
+- Add schedule notifications, richer approval history, and performance tests
+  for larger companies.
+
 ## Main routes
 
 The frontend uses hash-based routes:
